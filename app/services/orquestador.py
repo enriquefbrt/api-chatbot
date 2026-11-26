@@ -11,8 +11,8 @@ MAX_VUELTAS = 4
 
 SISTEMA = (
     "Eres un asistente de riesgo de un banco. Cuando tengas todos los datos de una solicitud de "
-    "prestamo, llama a la herramienta calcular_riesgo_impago. Si falta algun dato, pidelo. "
-    "Nunca inventes valores. Responde en espanol y de forma breve."
+    "préstamo, llama a la herramienta calcular_riesgo_impago. Si falta algún dato, pídelo. "
+    "Nunca inventes valores. Responde en español y de forma breve."
 )
 
 
@@ -27,7 +27,62 @@ def leer_argumentos(texto):
     return {}
 
 
-# TODO: definir_tool() -> dict con la definicion de la tool, sacando "parameters" de PrestamoEntrada
-# TODO: ejecutar_tool(nombre, argumentos_json) -> dict con "ok" True/False
-#       (tool desconocida, JSON roto, datos invalidos o campos inventados -> ok False con el error)
-# TODO: responder(mensajes, llm) -> ChatSalida, con el bucle LLM -> tool -> LLM (maximo MAX_VUELTAS)
+def definir_tool():
+    """Definición de la tool para el LLM. Los parametros salen de PrestamoEntrada."""
+    return {
+        "type": "function",
+        "function": {
+            "name": NOMBRE_TOOL,
+            "description": "Calcula la probabilidad de impago de una solicitud de préstamo y la decisión.",
+            "parameters": PrestamoEntrada.model_json_schema(),
+        },
+    }
+
+
+def ejecutar_tool(nombre, argumentos_json):
+    """Ejecuta la tool. Nunca lanza excepciones: devuelve siempre un dict con "ok"."""
+    if nombre != NOMBRE_TOOL:
+        return {"ok": False, "error": f"Herramienta desconocida: {nombre}"}
+    try:
+        datos = json.loads(argumentos_json)
+    except (json.JSONDecodeError, TypeError):
+        return {"ok": False, "error": "Los argumentos no son un JSON válido"}
+    if not isinstance(datos, dict):
+        return {"ok": False, "error": "Los argumentos deben ser un objeto JSON"}
+    try:
+        entrada = PrestamoEntrada(**datos)
+    except ValidationError as e:
+        return {"ok": False, "error": str(e)}
+    salida = predecir(entrada)
+    return {"ok": True, **salida.model_dump()}
+
+
+def responder(mensajes, llm):
+    """Bucle LLM -> tool -> LLM. Como mucho MAX_VUELTAS llamadas al LLM."""
+    historial = [{"role": "system", "content": SISTEMA}]
+    historial += [m.model_dump() for m in mensajes]
+    herramientas = [definir_tool()]
+    herramienta = None
+
+    for _ in range(MAX_VUELTAS):
+        respuesta = llm.completar(historial, herramientas)
+        llamadas = respuesta.get("tool_calls")
+        if not llamadas:
+            return ChatSalida(respuesta=respuesta.get("content") or "", herramienta=herramienta)
+
+        historial.append(respuesta)
+        for llamada in llamadas:
+            nombre = llamada["function"]["name"]
+            argumentos = llamada["function"]["arguments"]
+            resultado = ejecutar_tool(nombre, argumentos)
+            herramienta = HerramientaUsada(
+                nombre=nombre, argumentos=leer_argumentos(argumentos), resultado=resultado
+            )
+            historial.append(
+                {"role": "tool", "tool_call_id": llamada["id"], "content": json.dumps(resultado)}
+            )
+
+    return ChatSalida(
+        respuesta="No he podido completar el cálculo. Revisa los datos de la solicitud.",
+        herramienta=herramienta,
+    )
